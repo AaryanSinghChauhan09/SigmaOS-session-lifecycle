@@ -1,240 +1,231 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-session-lifecycle: session lifecycle component model.
+//! SigmaOS-session-lifecycle — loginctl session state machine.
 //!
-//! Real implementation: sessions, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Parses `loginctl list-sessions`/`show-session` output, models
+//! session states (online/closing/closing/removed), and detects
+//! stale/lingering sessions.
 
 use std::collections::BTreeMap;
-use std::fmt;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SessionState {
+    Online,
+    Closing,
+    Closed,
+    Removed,
+    Unknown,
+}
+
+impl SessionState {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "online" => Self::Online,
+            "closing" => Self::Closing,
+            "closed" => Self::Closed,
+            "removed" => Self::Removed,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Session {
     pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+    pub uid: u32,
+    pub user: String,
+    pub seat: Option<String>,
+    pub tty: Option<String>,
+    pub state: SessionState,
+    pub service: Option<String>,
+    pub leader: Option<u32>,
+    pub type_: Option<String>,
+    pub class: Option<String>,
+    pub desktop: Option<String>,
+    pub remote: Option<String>,
+    pub active: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
-
-#[derive(Debug)]
-pub enum SessionLifecycleError {
-    EmptySessionName,
-    DuplicateSession(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for SessionLifecycleError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptySessionName => write!(f, "session name must not be empty"),
-            Self::DuplicateSession(id) => write!(f, "duplicate session {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
-        }
-    }
-}
-
-impl std::error::Error for SessionLifecycleError {}
-
-pub struct SessionLifecycle {
-    pub name: String,
-    sessions: BTreeMap<String, Session>,
-    events: BTreeMap<String, Event>,
-}
-
-impl SessionLifecycle {
-    pub fn new(name: impl Into<String>) -> Self {
+impl Default for Session {
+    fn default() -> Self {
         Self {
-            name: name.into(),
-            sessions: BTreeMap::new(),
-            events: BTreeMap::new(),
+            id: String::new(),
+            uid: 0,
+            user: String::new(),
+            seat: None,
+            tty: None,
+            state: SessionState::Unknown,
+            service: None,
+            leader: None,
+            type_: None,
+            class: None,
+            desktop: None,
+            remote: None,
+            active: false,
         }
     }
+}
 
-    pub fn add_session(&mut self, item: Session) -> Result<(), SessionLifecycleError> {
-        if item.name.trim().is_empty() {
-            return Err(SessionLifecycleError::EmptySessionName);
-        }
-        let id = item.id.clone();
-        if self.sessions.contains_key(&id) {
-            return Err(SessionLifecycleError::DuplicateSession(id.clone()));
-        }
-        self.sessions.insert(id, item);
-        Ok(())
-    }
-
-    pub fn session_count(&self) -> usize {
-        self.sessions.len()
-    }
-
-    pub fn get_session(&self, id: &str) -> Option<&Session> {
-        self.sessions.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), SessionLifecycleError> {
-        if event.subject.trim().is_empty() {
-            return Err(SessionLifecycleError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn sessions(&self) -> impl Iterator<Item = &Session> {
-        self.sessions.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.sessions.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, SessionLifecycleError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(SessionLifecycleError::Io(e)),
+/// Parse `loginctl show-session <id> -p ...` KEY=VALUE output.
+pub fn parse_show(text: &str) -> Session {
+    let mut s = Session::default();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || SessionLifecycleError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_session(Session {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
-            }
+        match k {
+            "Id" => s.id = v.to_string(),
+            "Uid" => s.uid = v.parse().unwrap_or(0),
+            "Name" => s.user = v.to_string(),
+            "Seat" => s.seat = opt(v),
+            "TTY" => s.tty = opt(v),
+            "State" => s.state = SessionState::parse(v),
+            "Service" => s.service = opt(v),
+            "Leader" => s.leader = v.parse().ok(),
+            "Type" => s.type_ = opt(v),
+            "Class" => s.class = opt(v),
+            "Desktop" => s.desktop = opt(v),
+            "Remote" => s.remote = opt(v),
+            "Active" => s.active = v == "yes",
+            _ => {}
         }
-        Ok(store)
     }
+    s
+}
+
+fn opt(v: &str) -> Option<String> {
+    if v.is_empty() {
+        None
+    } else {
+        Some(v.to_string())
+    }
+}
+
+/// Parse `loginctl list-sessions --no-legend` columns:
+/// SESSION UID USER SEAT TTY
+pub fn parse_list(text: &str) -> Vec<(String, u32, String)> {
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if f.len() < 3 {
+                return None;
+            }
+            Some((
+                f[0].to_string(),
+                f[1].parse().unwrap_or(0),
+                f[2].to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// Lifecycle transitions: valid next states.
+pub fn can_transition(from: SessionState, to: SessionState) -> bool {
+    use SessionState::*;
+    matches!(
+        (from, to),
+        (Online, Closing)
+            | (Online, Closed)
+            | (Online, Removed)
+            | (Closing, Closed)
+            | (Closing, Removed)
+            | (Closed, Removed)
+    )
+}
+
+/// Stale sessions: Online for longer than `max_age_secs` (caller
+/// supplies age map since loginctl doesn't expose it directly).
+pub fn stale(sessions: &[Session], ages: &BTreeMap<String, u64>, max_age: u64) -> Vec<String> {
+    sessions
+        .iter()
+        .filter(|s| s.state == SessionState::Online)
+        .filter(|s| ages.get(&s.id).copied().unwrap_or(0) > max_age)
+        .map(|s| s.id.clone())
+        .collect()
+}
+
+/// Terminate-session plan (loginctl terminate-session).
+pub fn terminate_argv(session_id: &str) -> Vec<String> {
+    vec![
+        "loginctl".into(),
+        "terminate-session".into(),
+        session_id.into(),
+    ]
+}
+
+/// Kill-session plan (SIGKILL to leader).
+pub fn kill_argv(leader_pid: u32) -> Vec<String> {
+    vec!["kill".into(), "-KILL".into(), leader_pid.to_string()]
+}
+
+/// Run `loginctl list-sessions --no-legend`.
+pub fn list_sessions() -> Result<Vec<(String, u32, String)>, String> {
+    let out = std::process::Command::new("loginctl")
+        .args(["list-sessions", "--no-legend"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err("loginctl failed".into());
+    }
+    Ok(parse_list(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Run `loginctl show-session <id>`.
+pub fn show_session(id: &str) -> Result<Session, String> {
+    let out = std::process::Command::new("loginctl")
+        .args(["show-session", id])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("show-session {id} failed"));
+    }
+    Ok(parse_show(&String::from_utf8_lossy(&out.stdout)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_session(id: &str, name: &str) -> Session {
-        Session {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn parse_show_session() {
+        let t = "Id=3\nUid=1000\nName=alice\nSeat=seat0\nTTY=tty2\n\
+                 State=online\nService=sshd\nLeader=1234\nType=tty\n\
+                 Class=user\nDesktop=\nRemote=yes\nActive=yes\n";
+        let s = parse_show(t);
+        assert_eq!(s.id, "3");
+        assert_eq!(s.user, "alice");
+        assert_eq!(s.state, SessionState::Online);
+        assert!(s.active);
+        assert_eq!(s.leader, Some(1234));
+        assert!(s.desktop.is_none());
+        assert_eq!(s.remote.as_deref(), Some("yes"));
     }
 
     #[test]
-    fn test_create() {
-        let m = SessionLifecycle::new("SessionLifecycle");
-        assert_eq!(m.name, "SessionLifecycle");
-        assert_eq!(m.session_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn parse_list_sessions() {
+        let t = "3 1000 alice seat0 tty2\n4 0 root - -\n";
+        let v = parse_list(t);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].0, "3");
+        assert_eq!(v[1].1, 0);
     }
 
     #[test]
-    fn test_add_session() {
-        let mut m = SessionLifecycle::new("SessionLifecycle");
-        m.add_session(sample_session("a1", "Alpha")).unwrap();
-        assert_eq!(m.session_count(), 1);
-        assert!(m.get_session("a1").is_some());
+    fn transitions() {
+        assert!(can_transition(SessionState::Online, SessionState::Closing));
+        assert!(can_transition(SessionState::Closing, SessionState::Removed));
+        assert!(!can_transition(SessionState::Removed, SessionState::Online));
+        assert!(!can_transition(SessionState::Closed, SessionState::Online));
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = SessionLifecycle::new("SessionLifecycle");
-        assert!(m.add_session(sample_session("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = SessionLifecycle::new("SessionLifecycle");
-        m.add_session(sample_session("x", "One")).unwrap();
-        assert!(m.add_session(sample_session("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = SessionLifecycle::new("SessionLifecycle");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
+    fn stale_detection() {
+        let s = Session {
+            id: "1".into(),
+            state: SessionState::Online,
+            ..Default::default()
         };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+        let mut ages = BTreeMap::new();
+        ages.insert("1".to_string(), 9999u64);
+        assert_eq!(stale(&[s], &ages, 3600), vec!["1".to_string()]);
     }
 }

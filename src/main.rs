@@ -1,164 +1,106 @@
-//! SigmaOS-session-lifecycle — CLI over the persistent session store.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! sigmaos-session — loginctl session lifecycle CLI.
 //!
-//! Commands:
-//!   session add <id> <name> [kind] [detail]
-//!   session list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//! Usage:
+//!   sigmaos-session list              # sessions
+//!   sigmaos-session show <id>         # session detail
+//!   sigmaos-session terminate <id>    # plan terminate (dry-run)
+//!   sigmaos-session kill <pid>        # plan SIGKILL (dry-run)
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_SESSION_LIFECYCLE_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/session-lifecycle.db`.
+//! All mutating ops print the argv plan; pass --yes to execute.
 
-use std::path::PathBuf;
+use session_lifecycle as lib;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use session_lifecycle::{Event, Session, SessionLifecycle};
-
-fn fail(msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("sigmaos-session-lifecycle: {msg}");
-    ExitCode::FAILURE
-}
-
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-session-lifecycle [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 session add <id> <name> [kind] [detail]\n\
-         \x20 session list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
-    std::process::exit(2);
-}
-
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_SESSION_LIFECYCLE_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/session-lifecycle.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/session-lifecycle.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("session-lifecycle.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        eprintln!("usage: sigmaos-session <list|show|terminate|kill> [args]");
+        return ExitCode::from(2);
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let mut store = match SessionLifecycle::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "session" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_session(Session {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    let yes = args.iter().any(|a| a == "--yes");
+    match args[1].as_str() {
+        "list" => match lib::list_sessions() {
+            Ok(v) => {
+                for (id, uid, user) in &v {
+                    println!("{id:>4} {uid:>6} {user}");
                 }
+                println!("{} session(s)", v.len());
+                ExitCode::SUCCESS
             }
-            Some("list") => {
-                for it in store.sessions() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
-                }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
             }
-            _ => usage(),
         },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+        "show" => {
+            let Some(id) = args.get(2) else {
+                eprintln!("usage: sigmaos-session show <id>");
+                return ExitCode::from(2);
+            };
+            match lib::show_session(id) {
+                Ok(s) => {
+                    println!(
+                        "id={} uid={} user={} state={:?} seat={:?} tty={:?}",
+                        s.id, s.uid, s.user, s.state, s.seat, s.tty
+                    );
+                    println!("service={:?} leader={:?} type={:?} class={:?} desktop={:?} remote={:?} active={}",
+                        s.service, s.leader, s.type_, s.class, s.desktop, s.remote, s.active);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
                 }
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
+        }
+        "terminate" => {
+            let Some(id) = args.get(2) else {
+                eprintln!("usage: sigmaos-session terminate <id> [--yes]");
+                return ExitCode::from(2);
+            };
+            let argv = lib::terminate_argv(id);
+            if !yes {
+                println!("# dry-run: {}", argv.join(" "));
+                return ExitCode::SUCCESS;
+            }
+            match std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .status()
+            {
+                Ok(s) if s.success() => ExitCode::SUCCESS,
+                Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
                 }
             }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("sessions: {}", store.session_count());
-            println!("events: {}", store.event_count());
         }
-        _ => usage(),
-    }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
+        "kill" => {
+            let Some(pid) = args.get(2).and_then(|s| s.parse::<u32>().ok()) else {
+                eprintln!("usage: sigmaos-session kill <pid> [--yes]");
+                return ExitCode::from(2);
+            };
+            let argv = lib::kill_argv(pid);
+            if !yes {
+                println!("# dry-run: {}", argv.join(" "));
+                return ExitCode::SUCCESS;
+            }
+            match std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .status()
+            {
+                Ok(s) if s.success() => ExitCode::SUCCESS,
+                Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: sigmaos-session <list|show|terminate|kill> [args]");
+            ExitCode::from(2)
         }
     }
-    ExitCode::SUCCESS
 }
