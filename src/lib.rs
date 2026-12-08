@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-session-lifecycle — loginctl session state machine.
 //!
 //! Parses `loginctl list-sessions`/`show-session` output, models
