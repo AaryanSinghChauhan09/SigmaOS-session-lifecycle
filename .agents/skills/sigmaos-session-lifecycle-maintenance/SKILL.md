@@ -1,6 +1,6 @@
 ---
 name: sigmaos-session-lifecycle-maintenance
-description: Maintain SigmaOS-session-lifecycle (system): session lifecycle
+description: "Maintain SigmaOS-session-lifecycle (system): session lifecycle"
 ---
 
 # SigmaOS-session-lifecycle Maintenance & Parity Skill
