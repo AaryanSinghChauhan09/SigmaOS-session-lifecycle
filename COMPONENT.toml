@@ -7,7 +7,7 @@ description = "session lifecycle"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-session-lifecycle"]
 depends_on = []
 
 [maturity]
