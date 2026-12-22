@@ -4,7 +4,7 @@ session lifecycle
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-session-lifecycle`
 - **Maturity:** Implemented
 - **Language:** rust
 
